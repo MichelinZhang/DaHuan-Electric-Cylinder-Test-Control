@@ -1,0 +1,2 @@
+timestamp,group,cycle,step_idx,axis,target_mm,actual_mm,step_displacement_mm,peak_current_ma,peak_force_out
+2026-04-14T07:55:05.655362+00:00,g1,1,0,A,30.7,30.7,30.7,65443.0,100.0

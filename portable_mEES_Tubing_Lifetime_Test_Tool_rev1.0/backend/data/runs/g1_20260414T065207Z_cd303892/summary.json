@@ -1,0 +1,80 @@
+{
+  "run_id": "g1_20260414T065207Z_cd303892",
+  "group": "g1",
+  "status": "stopped",
+  "reason": "STOPPED_BY_OPERATOR",
+  "error_message": null,
+  "started_at": "2026-04-14T06:52:07.572906+00:00",
+  "finished_at": "2026-04-14T06:53:05.536461+00:00",
+  "cycles_total": 10,
+  "cycles_completed": 3,
+  "sequence_length": 3,
+  "sequence": [
+    {
+      "id": "1",
+      "type": "MOVE_A",
+      "pos": 30.7,
+      "speed": 1.0,
+      "force": 100.0,
+      "time": null
+    },
+    {
+      "id": "1776149508721",
+      "type": "DELAY",
+      "pos": null,
+      "speed": null,
+      "force": null,
+      "time": 5.0
+    },
+    {
+      "id": "1776149514628",
+      "type": "MOVE_A",
+      "pos": 0.0,
+      "speed": 1.0,
+      "force": 100.0,
+      "time": null
+    }
+  ],
+  "safety_limits_ma": {
+    "A": 200000.0,
+    "B": 200000.0
+  },
+  "run_snapshot": {
+    "selected_group": "g1",
+    "housing_max_mm": {
+      "axisA": 30,
+      "axisB": 30,
+      "axisC": 30,
+      "axisD": 30
+    }
+  },
+  "config": {
+    "simulation_mode": false,
+    "axisA": {
+      "port": "COM4",
+      "slave_id": 1,
+      "home_direction": 0,
+      "home_timeout_s": 20.0,
+      "stroke_max_mm": 30.75,
+      "housing_max_mm": 30.75,
+      "max_speed_mm_s": 300.0,
+      "accel_pct": 50.0,
+      "axis_mode": "hardware"
+    },
+    "axisB": {
+      "port": "COM4",
+      "slave_id": 2,
+      "home_direction": 0,
+      "home_timeout_s": 20.0,
+      "stroke_max_mm": 30.0,
+      "housing_max_mm": 30.0,
+      "max_speed_mm_s": 300.0,
+      "accel_pct": 50.0,
+      "axis_mode": "hardware"
+    }
+  },
+  "files": {
+    "steps_csv": "steps.csv",
+    "summary_json": "summary.json"
+  }
+}
