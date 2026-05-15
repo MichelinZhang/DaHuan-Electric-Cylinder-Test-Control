@@ -1,0 +1,50 @@
+{
+  "run_id": "g1_20260515T084854Z_3962f5ae",
+  "group": "g1",
+  "status": "finished",
+  "reason": "FINISHED",
+  "error_message": null,
+  "started_at": "2026-05-15T08:48:54.171331+00:00",
+  "finished_at": "2026-05-15T08:48:54.225369+00:00",
+  "cycles_total": 1,
+  "cycles_completed": 1,
+  "sequence_length": 1,
+  "sequence": [
+    {
+      "id": "1",
+      "type": "DELAY",
+      "time": 0.05
+    }
+  ],
+  "safety_limits_ma": {},
+  "run_snapshot": {},
+  "config": {
+    "simulation_mode": true,
+    "axisA": {
+      "port": "COM3",
+      "slave_id": 1,
+      "home_direction": 0,
+      "home_timeout_s": 5.0,
+      "stroke_max_mm": 30.0,
+      "housing_max_mm": 30.0,
+      "max_speed_mm_s": 300.0,
+      "accel_pct": 50.0,
+      "axis_mode": "auto"
+    },
+    "axisB": {
+      "port": "COM4",
+      "slave_id": 2,
+      "home_direction": 0,
+      "home_timeout_s": 5.0,
+      "stroke_max_mm": 30.0,
+      "housing_max_mm": 30.0,
+      "max_speed_mm_s": 300.0,
+      "accel_pct": 50.0,
+      "axis_mode": "auto"
+    }
+  },
+  "files": {
+    "steps_csv": "steps.csv",
+    "summary_json": "summary.json"
+  }
+}

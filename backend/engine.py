@@ -18,6 +18,28 @@ HARD_CLEAR_ALARMS = {0x0F, 0x16, 0x19, 0x25}
 PREHOME_GUARD_ALARMS = {0x82, 0x83, 0x84}
 ACTIVE_STATES = {"HOMING", "RUNNING", "PAUSED"}
 COMM_FAILURE_THRESHOLD = 5
+COMM_RECONNECT_INTERVAL_S = 5.0
+
+ALARM_DESCRIPTIONS: dict[int, str] = {
+    0x01: "Motor overcurrent (soft-clearable)",
+    0x0F: "Encoder error (hard fault)",
+    0x14: "Following error (soft-clearable)",
+    0x16: "Motor overheat (hard fault)",
+    0x18: "Drive overload (soft-clearable)",
+    0x19: "Power supply fault (hard fault)",
+    0x20: "Position overflow (soft-clearable)",
+    0x21: "Speed overflow (soft-clearable)",
+    0x25: "Communication timeout (hard fault)",
+    0x2B: "Encoder signal interference (soft-clearable)",
+    0x2C: "Phase loss (soft-clearable)",
+    0x82: "Pre-home guard: axis not homed",
+    0x83: "Pre-home guard: move rejected before homing",
+    0x84: "Pre-home guard: homing incomplete",
+}
+
+
+def get_alarm_description(alarm_code: int) -> str:
+    return ALARM_DESCRIPTIONS.get(alarm_code, f"Unknown alarm 0x{alarm_code:02X}")
 
 
 def _normalize_axis_cfg(axis_cfg: dict, default_port: str, default_slave_id: int) -> dict:
@@ -854,6 +876,7 @@ class PairEngine:
         total_cycles: int,
         safety_limits: Optional[dict] = None,
         run_snapshot: Optional[dict] = None,
+        auto_home: bool = False,
     ) -> tuple[bool, str]:
         if not sequence:
             return False, "Sequence is empty."
@@ -867,7 +890,7 @@ class PairEngine:
             self.pause_event.clear()
             self.fault_event.clear()
             self.error_reason = None
-            self.state = "RUNNING"
+            self.state = "HOMING" if auto_home else "RUNNING"
             self.progress_current = 0
             self.progress_total = int(total_cycles)
             self.current_step_idx = -1
@@ -876,7 +899,9 @@ class PairEngine:
 
         self._prepare_run_record(sequence, int(total_cycles), normalized_limits, run_snapshot)
         self._broadcast_status()
-        self.main_thread = threading.Thread(target=self._run_logic, args=(sequence, int(total_cycles)), daemon=True)
+        self.main_thread = threading.Thread(
+            target=self._run_logic, args=(sequence, int(total_cycles), bool(auto_home)), daemon=True
+        )
         self.main_thread.start()
         return True, "started"
 
@@ -922,8 +947,19 @@ class PairEngine:
         self.pause_event.clear()
         self._disable_all_motors()
 
-    def _run_logic(self, sequence: list, total_cycles: int) -> None:
-        self._safe_broadcast("log", f"Test starting. Target cycles: {total_cycles} (auto-homing skipped)")
+    def _run_logic(self, sequence: list, total_cycles: int, auto_home: bool = False) -> None:
+        if auto_home:
+            self._safe_broadcast("log", f"Test starting. Target cycles: {total_cycles} (auto-homing enabled)")
+            required_axes = self._axes_required_by_sequence(sequence)
+            if not self._home_all_axes(required_axes):
+                return
+            with self.state_lock:
+                if self.state == "HOMING":
+                    self.state = "RUNNING"
+            self._broadcast_status()
+            self._safe_broadcast("log", "Auto-homing completed, entering RUNNING state.")
+        else:
+            self._safe_broadcast("log", f"Test starting. Target cycles: {total_cycles} (auto-homing skipped)")
         self._update_run_summary(status="running")
         left_move = f"MOVE_{self.axis_left}"
         right_move = f"MOVE_{self.axis_right}"
@@ -1367,6 +1403,8 @@ class PairEngine:
         return True
 
     def _monitor_loop(self) -> None:
+        last_reconnect_attempt: Dict[str, float] = {self.axis_left: 0.0, self.axis_right: 0.0}
+
         while not self.shutdown_event.is_set():
             try:
                 with self.driver_lock:
@@ -1383,9 +1421,46 @@ class PairEngine:
 
                 self._check_axis_faults(self.axis_left, self.drv_a, status_a)
                 self._check_axis_faults(self.axis_right, self.drv_b, status_b)
+
+                if self.state not in ACTIVE_STATES:
+                    self._try_reconnect_axis(
+                        self.axis_left, self.drv_a, status_a, last_reconnect_attempt
+                    )
+                    self._try_reconnect_axis(
+                        self.axis_right, self.drv_b, status_b, last_reconnect_attempt
+                    )
             except Exception as exc:
                 logging.error("Monitor loop error: %s", exc)
             time.sleep(0.1)
+
+    def _try_reconnect_axis(
+        self,
+        axis_name: str,
+        driver: CylinderDriver,
+        status: dict,
+        last_attempt: Dict[str, float],
+    ) -> None:
+        if driver.simulation_mode:
+            return
+        if status:
+            return
+        if driver.connected:
+            return
+        now = time.time()
+        if now - last_attempt.get(axis_name, 0.0) < COMM_RECONNECT_INTERVAL_S:
+            return
+        last_attempt[axis_name] = now
+        try:
+            driver.disconnect()
+            if driver.connect():
+                self._safe_broadcast(
+                    "log", f"[{axis_name}] Auto-reconnected after communication loss."
+                )
+                with self.state_lock:
+                    self._comm_failures[axis_name] = 0
+                    self._comm_last_ok_ts[axis_name] = now
+        except Exception:
+            pass
 
     def _update_comm_health(self, axis_name: str, status: dict) -> None:
         now = time.time()
@@ -1492,9 +1567,17 @@ class PairEngine:
         self._disable_all_motors()
         self._finalize_run_record(status="error", reason=reason, error_message=message)
 
+        alarm_desc = get_alarm_description(alarm_code) if alarm_code else ""
         self._safe_broadcast(
             "alarm",
-            {"axis": axis, "code": alarm_code, "severity": severity, "reason": reason, "message": message},
+            {
+                "axis": axis,
+                "code": alarm_code,
+                "severity": severity,
+                "reason": reason,
+                "message": message,
+                "description": alarm_desc,
+            },
         )
         self._safe_broadcast("log", message)
         self._broadcast_status()
@@ -1661,6 +1744,10 @@ class MultiGroupEngine:
 
         if group == "g1" and type_ in {"status", "progress", "step_update", "telemetry"}:
             self._safe_broadcast(type_, payload)
+
+        if type_ in {"status", "progress", "step_update"}:
+            group_payload = payload if not isinstance(payload, dict) else {**payload, "group": group}
+            self._safe_broadcast(f"group_{type_}", group_payload)
 
         self._safe_broadcast("group_event", {"group": group, "type": type_, "payload": payload})
 
@@ -2244,6 +2331,7 @@ class MultiGroupEngine:
         group: str = "g1",
         safety_limits: Optional[dict] = None,
         run_snapshot: Optional[dict] = None,
+        auto_home: bool = False,
     ) -> tuple[bool, str]:
         group_key = self._normalize_group(group)
         return self.groups[group_key].start_sequence(
@@ -2251,6 +2339,7 @@ class MultiGroupEngine:
             total_cycles,
             safety_limits=safety_limits,
             run_snapshot=run_snapshot,
+            auto_home=auto_home,
         )
 
     def pause(self, group: str = "g1") -> tuple[bool, str]:
@@ -2286,10 +2375,18 @@ class MultiGroupEngine:
         }
 
     def list_runs(self, limit: int = 50) -> list[dict]:
-        return self.groups["g1"].list_runs(limit=limit)
+        all_runs: list[dict] = []
+        for group_engine in self.groups.values():
+            all_runs.extend(group_engine.list_runs(limit=limit))
+        all_runs.sort(key=lambda row: str(row.get("started_at") or ""), reverse=True)
+        return all_runs[: max(1, int(limit))]
 
     def get_run(self, run_id: str) -> Optional[dict]:
-        return self.groups["g1"].get_run(run_id)
+        for group_engine in self.groups.values():
+            result = group_engine.get_run(run_id)
+            if result is not None:
+                return result
+        return None
 
 
 DualGroupEngine = MultiGroupEngine

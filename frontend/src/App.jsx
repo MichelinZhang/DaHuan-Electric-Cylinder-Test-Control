@@ -194,8 +194,9 @@ const validateSequence = (sequence, totalCycles, runtimeConfig) => {
       const speed = safeNumber(step.speed, NaN);
       const force = safeNumber(step.force, NaN);
       const axisLabel = String(step.type || '').split('_')[1] || 'A';
-      if (!Number.isFinite(pos) || pos < 0 || pos > 1000) {
-        errors.push(`Step ${stepNo}: position must be in [0, 1000] mm for axis ${axisLabel}.`);
+      const axisLimit = getAxisStrokeLimit(runtimeConfig, axisLabel);
+      if (!Number.isFinite(pos) || pos < 0 || pos > axisLimit) {
+        errors.push(`Step ${stepNo}: position must be in [0, ${axisLimit}] mm for axis ${axisLabel}.`);
       }
       if (!Number.isFinite(speed) || speed < 0 || speed > 100) {
         errors.push(`Step ${stepNo}: speed must be in [0, 100]%.`);
@@ -294,7 +295,8 @@ export default function App() {
   const [cylB, setCylB] = useState({ pos: 0, target: 0, force: 0, force_out: 0 });
   const [sequence, setSequence] = useState(INITIAL_SEQUENCE);
   const [logs, setLogs] = useState(["System initialized.", "Ready."]);
-  
+  const [alarmHistory, setAlarmHistory] = useState([]);
+
   const [historyA, setHistoryA] = useState(new Array(60).fill(0));
   const [historyB, setHistoryB] = useState(new Array(60).fill(0));
   const [observedStrokeMaxMm, setObservedStrokeMaxMm] = useState({ A: 30, B: 30, C: 30, D: 30 });
@@ -686,6 +688,14 @@ export default function App() {
 
     let disposed = false;
     let heartbeatTimer = null;
+    let reconnectAttempts = 0;
+
+    const getReconnectDelay = () => {
+      const base = 1000;
+      const maxDelay = 30000;
+      const delay = Math.min(base * Math.pow(1.5, reconnectAttempts), maxDelay);
+      return delay + Math.random() * 500;
+    };
 
     const connectWs = () => {
       if (disposed) return;
@@ -694,6 +704,7 @@ export default function App() {
       wsRef.current = socket;
 
       socket.onopen = () => {
+        reconnectAttempts = 0;
         setBackendConnected(true);
         addLog('[NET] Backend WebSocket connected.');
         heartbeatTimer = setInterval(() => {
@@ -856,6 +867,15 @@ export default function App() {
         if (type === 'alarm' && payload) {
           const codeHex = `0x${safeNumber(payload.code, 0).toString(16).toUpperCase().padStart(2, '0')}`;
           addLog(`[ALARM] ${payload.axis || '-'} ${codeHex} ${payload.message || ''}`.trim());
+          setAlarmHistory(prev => [{
+            timestamp: new Date().toISOString(),
+            axis: payload.axis || '-',
+            code: codeHex,
+            severity: payload.severity || 'unknown',
+            message: payload.message || '',
+            description: payload.description || '',
+            group: payload.group || '',
+          }, ...prev].slice(0, 200));
           return;
         }
 
@@ -879,7 +899,10 @@ export default function App() {
           heartbeatTimer = null;
         }
         if (!disposed) {
-          reconnectTimerRef.current = setTimeout(connectWs, 1500);
+          reconnectAttempts++;
+          const delay = getReconnectDelay();
+          addLog(`[NET] WebSocket closed. Reconnecting in ${(delay / 1000).toFixed(1)}s...`);
+          reconnectTimerRef.current = setTimeout(connectWs, delay);
         }
       };
     };
@@ -1819,6 +1842,7 @@ export default function App() {
           <NavButton active={activeTab === 'monitor'} onClick={() => setActiveTab('monitor')} icon={<LayoutDashboard size={20} />} label="Monitor" />
           <NavButton active={activeTab === 'editor'} onClick={() => setActiveTab('editor')} icon={<FileText size={20} />} label="Flow" />
           <NavButton active={activeTab === 'manual'} onClick={() => setActiveTab('manual')} icon={<Gamepad2 size={20} />} label="Manual" />
+          <NavButton active={activeTab === 'alarms'} onClick={() => setActiveTab('alarms')} icon={<Zap size={20} />} label="Alarms" />
         </div>
 
         <button onClick={() => setShowSettings((v) => !v)} className={`mt-auto p-3 transition-colors ${showSettings ? 'text-white' : 'text-white/40 hover:text-white'}`}>
@@ -1837,16 +1861,43 @@ export default function App() {
           <div className="flex items-center gap-4">
              <h1 className="text-base lg:text-lg font-bold tracking-wide">{APP_TITLE}</h1>
              <div className="h-4 w-[1px] bg-white/10" />
-             <div className="flex items-center gap-1 rounded-full border border-white/10 bg-black/20 p-1">
-               {['g1', 'g2'].map((group) => (
-                 <button
-                   key={`group-${group}`}
-                   onClick={() => setSelectedGroup(group)}
-                   className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${selectedGroup === group ? 'bg-sky-500/20 text-sky-300' : 'text-white/50 hover:text-white'}`}
-                 >
-                   {group.toUpperCase()}
-                 </button>
-               ))}
+             <div className="flex items-center gap-1 rounded-full border border-white/10 bg-black/20 p-1 relative">
+               {['g1', 'g2'].map((group) => {
+                 const gAxes = GROUP_TO_AXES[group] || [];
+                 const gConnected = gAxes.every(ax => {
+                   if (simulateMode) return true;
+                   const key = `axis${ax}`;
+                   return Boolean(diagnostics?.[key]?.connected);
+                 });
+                 const gState = groupsStatus?.[group]?.state || 'IDLE';
+                 const isActive = LOCKED_STATES.has(gState);
+                 return (
+                   <button
+                     key={`group-${group}`}
+                     onClick={() => setSelectedGroup(group)}
+                     className={`relative px-3 py-1 rounded-full text-[10px] font-bold transition-all duration-300 ${
+                       selectedGroup === group 
+                         ? 'bg-sky-500/20 text-sky-300 shadow-[0_0_12px_rgba(56,189,248,0.3)]' 
+                         : 'text-white/50 hover:text-white hover:bg-white/5'
+                     }`}
+                   >
+                     {selectedGroup === group && (
+                       <motion.div
+                         layoutId="group-indicator"
+                         className="absolute inset-0 rounded-full bg-sky-500/15 border border-sky-400/30"
+                         transition={{ type: 'spring', stiffness: 400, damping: 30 }}
+                       />
+                     )}
+                     <span className="relative z-10 flex items-center gap-1.5">
+                       <span className={`w-1.5 h-1.5 rounded-full ${
+                         !gConnected ? 'bg-red-400' : isActive ? 'bg-green-400 animate-pulse' : 'bg-emerald-400'
+                       }`} />
+                       {group.toUpperCase()}
+                       {isActive && <span className="text-[8px] text-green-300 ml-0.5">{gState}</span>}
+                     </span>
+                   </button>
+                 );
+               })}
              </div>
              
              {/* è¿žæŽ¥çŠ¶æ€æŒ‰é’® */}
@@ -1939,10 +1990,19 @@ export default function App() {
               >
                 {/* å·¦ä¾§ï¼š3D å¯è§†åŒ– (2/12) */}
                 <div className="col-span-2 flex flex-col gap-3 h-full min-h-0">
-                   <div className="flex-1 bg-neutral-900/40 border border-white/5 rounded-3xl relative overflow-hidden flex flex-col items-center justify-center gap-8 lg:gap-12 shadow-2xl backdrop-blur-sm min-h-0">
+                   <motion.div
+                      key={`cyl3d-${selectedGroup}`}
+                      initial={{ opacity: 0, x: -20, scale: 0.95 }}
+                      animate={{ opacity: 1, x: 0, scale: 1 }}
+                      transition={{ type: 'spring', stiffness: 300, damping: 25 }}
+                      className="flex-1 bg-neutral-900/40 border border-white/5 rounded-3xl relative overflow-hidden flex flex-col items-center justify-center gap-8 lg:gap-12 shadow-2xl backdrop-blur-sm min-h-0"
+                   >
                       <Cylinder3D label={`CYL-${displayAxes[0]}`} color={COLORS.primary} pos={cylA.pos} active={sequence[currentStepIdx]?.type === displayMoveTypeLeft} compact />
                       <Cylinder3D label={`CYL-${displayAxes[1]}`} color={COLORS.secondary} pos={cylB.pos} active={sequence[currentStepIdx]?.type === displayMoveTypeRight} compact />
-                   </div>
+                      <div className="absolute top-3 left-3 px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/20 text-[9px] font-bold text-sky-300">
+                        {selectedGroup.toUpperCase()}
+                      </div>
+                   </motion.div>
                 </div>
 
                 {/* ä¸­é—´ï¼šå›¾è¡¨ (7/12) */}
@@ -1965,6 +2025,69 @@ export default function App() {
 
                 {/* å³ä¾§ï¼šæ•°æ®ä¸Žæ—¥å¿— (3/12) */}
                 <div className="col-span-3 flex flex-col gap-3 h-full min-h-0">
+                  {/* Dual-Group Overview */}
+                  <div className="bg-neutral-900/40 border border-white/5 rounded-2xl p-3 backdrop-blur-sm shrink-0">
+                    <div className="flex items-center gap-2 mb-2">
+                      <Zap size={12} className="text-sky-400" />
+                      <span className="text-[10px] font-bold text-white/50 uppercase tracking-wider">Groups Overview</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {['g1', 'g2'].map((gk) => {
+                        const gAxes = GROUP_TO_AXES[gk] || [];
+                        const gState = groupsStatus?.[gk]?.state || 'IDLE';
+                        const gProgress = groupsStatus?.[gk]?.progress || { current: 0, total: 0 };
+                        const isActiveG = LOCKED_STATES.has(gState);
+                        const gConnected = gAxes.every(ax => {
+                          if (simulateMode) return true;
+                          const key = `axis${ax}`;
+                          return Boolean(diagnostics?.[key]?.connected);
+                        });
+                        const isSelected = selectedGroup === gk;
+                        return (
+                          <motion.button
+                            key={gk}
+                            onClick={() => setSelectedGroup(gk)}
+                            whileHover={{ scale: 1.02 }}
+                            whileTap={{ scale: 0.98 }}
+                            className={`relative p-2 rounded-xl text-left transition-all duration-200 border ${
+                              isSelected
+                                ? 'border-sky-500/40 bg-sky-500/10 shadow-[0_0_8px_rgba(56,189,248,0.15)]'
+                                : 'border-white/5 bg-black/20 hover:border-white/10'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="text-[10px] font-bold text-white/80">{gk.toUpperCase()}</span>
+                              <span className={`w-2 h-2 rounded-full ${
+                                !gConnected ? 'bg-red-400' : isActiveG ? 'bg-green-400 animate-pulse' : 'bg-emerald-400/60'
+                              }`} />
+                            </div>
+                            <div className={`text-[9px] font-mono ${
+                              isActiveG ? 'text-green-300' : gState === 'ERROR' ? 'text-red-400' : 'text-white/40'
+                            }`}>
+                              {gState}
+                            </div>
+                            {isActiveG && gProgress.total > 0 && (
+                              <div className="mt-1">
+                                <div className="h-1 rounded-full bg-white/10 overflow-hidden">
+                                  <motion.div
+                                    className="h-full bg-sky-400/60 rounded-full"
+                                    initial={{ width: 0 }}
+                                    animate={{ width: `${Math.min(100, (gProgress.current / gProgress.total) * 100)}%` }}
+                                    transition={{ duration: 0.5 }}
+                                  />
+                                </div>
+                                <div className="text-[8px] text-white/30 mt-0.5">{gProgress.current}/{gProgress.total}</div>
+                              </div>
+                            )}
+                            <div className="text-[8px] text-white/30 mt-1">
+                              {gAxes.join('/')} {gConnected ? '' : '(disconnected)'}
+                            </div>
+                          </motion.button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <CompactStatusCard label={`Cylinder ${displayAxes[0]}`} pos={cylA.pos} force={cylA.force_out} color={COLORS.primary} />
                   <CompactStatusCard label={`Cylinder ${displayAxes[1]}`} pos={cylB.pos} force={cylB.force_out} color={COLORS.secondary} />
 
@@ -2186,6 +2309,49 @@ export default function App() {
                     onStop={() => runManualStop('B')}
                    onMove={() => runManualMove('B', manualMoveByAxis?.B)}
                  />
+              </motion.div>
+            )}
+
+            {activeTab === 'alarms' && (
+              <motion.div 
+                key="alarms"
+                initial={{ opacity: 0, scale: 0.95 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.95 }}
+                transition={{ duration: 0.3 }}
+                className="flex flex-col gap-4 h-full min-h-0 overflow-auto"
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="text-lg font-semibold text-white">Alarm History</h2>
+                  <button
+                    onClick={() => setAlarmHistory([])}
+                    className="px-3 py-1 text-xs rounded bg-red-600/20 text-red-400 hover:bg-red-600/40 transition-colors"
+                  >
+                    Clear
+                  </button>
+                </div>
+                {alarmHistory.length === 0 ? (
+                  <div className="text-white/40 text-sm text-center py-8">No alarms recorded.</div>
+                ) : (
+                  <div className="space-y-2 overflow-auto max-h-[calc(100vh-200px)]">
+                    {alarmHistory.map((alarm, idx) => (
+                      <div key={idx} className={`p-3 rounded-lg border ${
+                        alarm.severity === 'hard' ? 'border-red-500/40 bg-red-500/10' : 'border-yellow-500/40 bg-yellow-500/10'
+                      }`}>
+                        <div className="flex items-center justify-between text-xs">
+                          <span className={`font-mono ${alarm.severity === 'hard' ? 'text-red-400' : 'text-yellow-400'}`}>
+                            {alarm.code} | Axis {alarm.axis} {alarm.group ? `(${alarm.group})` : ''}
+                          </span>
+                          <span className="text-white/40">{new Date(alarm.timestamp).toLocaleTimeString()}</span>
+                        </div>
+                        <div className="text-sm text-white/80 mt-1">{alarm.message}</div>
+                        {alarm.description && (
+                          <div className="text-xs text-white/50 mt-1">{alarm.description}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </motion.div>
             )}
 

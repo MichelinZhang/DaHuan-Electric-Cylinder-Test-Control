@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Literal, Optional, Union
 
 import uvicorn
@@ -10,13 +11,52 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from driver import enumerate_serial_ports
 from engine import ACTIVE_STATES, DualGroupEngine
 
-app = FastAPI()
 MAX_SAFETY_LIMIT_MA = 200000.0
 
-# Initialized on startup
 engine: Optional[DualGroupEngine] = None
 runtime_config = None
 connect_lock = asyncio.Lock()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global engine, runtime_config
+
+    app.state.loop = asyncio.get_running_loop()
+
+    runtime_config = EngineConfig()
+    engine = DualGroupEngine(
+        broadcast_func=sync_broadcast,
+        config=runtime_config.model_dump(),
+    )
+
+    try:
+        auto_result = await asyncio.to_thread(
+            engine.auto_connect,
+            1,
+            8,
+            runtime_config.model_dump(),
+        )
+    except Exception as exc:
+        auto_result = {"connected": False, "config": runtime_config.model_dump(), "logs": [f"Startup auto-connect exception: {exc}"]}
+
+    for line in auto_result.get("logs", []):
+        sync_broadcast("log", f"[AUTO_CONNECT] {line}")
+
+    if auto_result.get("connected"):
+        try:
+            runtime_config = EngineConfig.model_validate(auto_result["config"])
+            _broadcast_config()
+        except Exception as exc:
+            sync_broadcast("log", f"[AUTO_CONNECT] Config apply skipped due to validation error: {exc}")
+
+    yield
+
+    if engine is not None:
+        engine.shutdown()
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 class ConnectionManager:
@@ -102,6 +142,25 @@ def _build_safety_limits_payload(req: "RunRequest") -> dict:
             continue
         payload[str(key)] = val
     return payload
+
+
+def _validate_sequence_positions(sequence: List["StepItem"], config: "EngineConfig", group: str = "g1") -> Optional[str]:
+    axis_limits = {
+        "MOVE_A": config.axisA.housing_max_mm,
+        "MOVE_B": config.axisB.housing_max_mm,
+        "MOVE_C": config.axisC.housing_max_mm,
+        "MOVE_D": config.axisD.housing_max_mm,
+    }
+    for idx, step in enumerate(sequence):
+        step_type = step.type
+        if step_type in axis_limits and step.pos is not None:
+            limit = axis_limits[step_type]
+            if step.pos > limit:
+                return (
+                    f"Step {idx + 1} ({step_type}): position {step.pos:.2f}mm "
+                    f"exceeds axis limit {limit:.2f}mm."
+                )
+    return None
 
 
 class AxisConfig(BaseModel):
@@ -223,6 +282,7 @@ class RunRequest(BaseModel):
     cycles: int = Field(ge=1, le=100000)
     safety_limits: Optional[SafetyLimits] = None
     run_snapshot: Optional[Dict[str, Any]] = None
+    auto_home: bool = False
 
 
 class ManualMoveRequest(BaseModel):
@@ -260,43 +320,6 @@ class GroupView(BaseModel):
     axes: List[Literal["A", "B", "C", "D"]]
 
 
-@app.on_event("startup")
-async def on_startup() -> None:
-    global engine, runtime_config
-
-    app.state.loop = asyncio.get_running_loop()
-
-    runtime_config = EngineConfig()
-    engine = DualGroupEngine(
-        broadcast_func=sync_broadcast,
-        config=runtime_config.model_dump(),
-    )
-
-    try:
-        auto_result = await asyncio.to_thread(
-            engine.auto_connect,
-            1,
-            8,
-            runtime_config.model_dump(),
-        )
-    except Exception as exc:
-        auto_result = {"connected": False, "config": runtime_config.model_dump(), "logs": [f"Startup auto-connect exception: {exc}"]}
-
-    for line in auto_result.get("logs", []):
-        sync_broadcast("log", f"[AUTO_CONNECT] {line}")
-
-    if auto_result.get("connected"):
-        try:
-            runtime_config = EngineConfig.model_validate(auto_result["config"])
-            _broadcast_config()
-        except Exception as exc:
-            sync_broadcast("log", f"[AUTO_CONNECT] Config apply skipped due to validation error: {exc}")
-
-
-@app.on_event("shutdown")
-async def on_shutdown() -> None:
-    if engine is not None:
-        engine.shutdown()
 
 
 app.add_middleware(
@@ -313,19 +336,33 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     await manager.connect(websocket)
     try:
         if engine is not None:
-            snapshot = engine.get_snapshot("g1")
+            groups_snapshot = engine.get_groups_snapshot()
+            for group_key, snapshot in groups_snapshot.items():
+                await websocket.send_json(
+                    {
+                        "type": "group_status",
+                        "payload": {
+                            "group": group_key,
+                            "state": snapshot["state"],
+                            "reason": snapshot["reason"],
+                            "progress": snapshot["progress"],
+                            "step_idx": snapshot["step_idx"],
+                        },
+                    }
+                )
+            g1_snapshot = groups_snapshot.get("g1", {})
             await websocket.send_json(
                 {
                     "type": "status",
                     "payload": {
-                        "state": snapshot["state"],
-                        "reason": snapshot["reason"],
-                        "progress": snapshot["progress"],
-                        "step_idx": snapshot["step_idx"],
+                        "state": g1_snapshot.get("state", "IDLE"),
+                        "reason": g1_snapshot.get("reason"),
+                        "progress": g1_snapshot.get("progress", {"current": 0, "total": 0}),
+                        "step_idx": g1_snapshot.get("step_idx", -1),
                     },
                 }
             )
-            await websocket.send_json({"type": "groups_status", "payload": engine.get_groups_snapshot()})
+            await websocket.send_json({"type": "groups_status", "payload": groups_snapshot})
             await websocket.send_json({"type": "telemetry_all", "payload": engine.get_telemetry_snapshot()})
         if runtime_config is not None:
             await websocket.send_json({"type": "config", "payload": runtime_config.model_dump()})
@@ -580,6 +617,10 @@ async def reset_alarm(req: AlarmResetRequest) -> dict:
 async def start_test(req: RunRequest) -> dict:
     if engine is None:
         raise HTTPException(status_code=503, detail="Engine not ready")
+    if runtime_config is not None:
+        pos_error = _validate_sequence_positions(req.sequence, runtime_config, "g1")
+        if pos_error:
+            raise HTTPException(status_code=422, detail=pos_error)
 
     seq_data = [step.model_dump() for step in req.sequence]
     safety_limits = _build_safety_limits_payload(req)
@@ -590,6 +631,7 @@ async def start_test(req: RunRequest) -> dict:
         "g1",
         safety_limits,
         req.run_snapshot or {},
+        req.auto_home,
     )
     if not ok:
         raise HTTPException(status_code=409, detail=msg)
@@ -633,6 +675,10 @@ async def stop_test() -> dict:
 async def start_group(group: Literal["g1", "g2"], req: RunRequest) -> dict:
     if engine is None:
         raise HTTPException(status_code=503, detail="Engine not ready")
+    if runtime_config is not None:
+        pos_error = _validate_sequence_positions(req.sequence, runtime_config, group)
+        if pos_error:
+            raise HTTPException(status_code=422, detail=pos_error)
 
     seq_data = [step.model_dump() for step in req.sequence]
     safety_limits = _build_safety_limits_payload(req)
@@ -643,6 +689,7 @@ async def start_group(group: Literal["g1", "g2"], req: RunRequest) -> dict:
         group,
         safety_limits,
         req.run_snapshot or {},
+        req.auto_home,
     )
     if not ok:
         raise HTTPException(status_code=409, detail=msg)
